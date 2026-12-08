@@ -286,6 +286,12 @@ def header_file(enable_taskqueue):
 def header_file(enable_taskqueue):
     return f'''#include <ATen/ATen.h>
 #include <torch_npu/csrc/core/npu/NPUWorkspaceAllocator.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+#include <torch_npu/csrc/core/npu/NPUGraphsUtils.h>
+#include <c10/core/DeviceGuard.h>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
 {'#include <torch_npu/csrc/framework/OpCommand.h>' if {enable_taskqueue} else ''}'''
 
 
@@ -295,9 +301,129 @@ def allocate_memory(size, stream):
     workspace_addr_ptr = work_ptr->ptr_;'''
 
 
+@backend_strategy_registry.register("mindspore", "workspace_support")
+def workspace_support():
+    return "", "workspace_addr_ptr", ""
+
+
+@backend_strategy_registry.register("torch_npu", "workspace_support")
+def workspace_support():
+    return r"""
+// The queued handler owns the workspace through submission. TorchNPU's
+// caching allocator orders reuse on the stream on which at::empty allocates.
+// An uncached allocation instead retires after a CANN event on that stream.
+class LaunchWorkspace {
+ public:
+  LaunchWorkspace(uint64_t size, aclrtStream stream) : stream_(stream) {
+    static const bool force_uncached = [] {
+      const char* value = std::getenv("PYTORCH_NO_NPU_MEMORY_CACHING");
+      return value && std::strtol(value, nullptr, 10) != 0;
+    }();
+    const auto current = c10_npu::getCurrentNPUStream();
+    TORCH_CHECK(current.stream(false) == stream_, "Triton workspace stream is not the current NPU stream");
+    device_ = current.device();
+    TORCH_CHECK(size <= INT64_MAX - 32, "Triton workspace size is out of range");
+    if (!force_uncached || c10_npu::captureStatusMayInitCtx(stream_) != c10_npu::CaptureStatus::None) {
+      tensor_ = at::empty(static_cast<int64_t>(size), at::TensorOptions().device(device_).dtype(at::kByte));
+      // A block's owning stream may reuse same-stream memory immediately.
+      // Recording this use forces the caching allocator to retire it through
+      // an event after the launch handler releases the Tensor.
+      c10_npu::NPUCachingAllocator::recordStream(tensor_.storage().data_ptr(), current);
+      data_ = tensor_.data_ptr();
+      return;
+    }
+    auto status = aclrtCreateEventWithFlag(&event_, ACL_EVENT_SYNC);
+    TORCH_CHECK(status == ACL_SUCCESS, "Triton workspace event creation failed: ", status);
+    status = aclrtMallocAlign32(&data_, size + 32, ACL_MEM_MALLOC_HUGE_FIRST);
+    if (status != ACL_SUCCESS) {
+      const auto destroy_status = aclrtDestroyEvent(event_);
+      if (destroy_status != ACL_SUCCESS) {
+        std::fprintf(stderr, "Triton workspace event cleanup failed: %d\n", static_cast<int>(destroy_status));
+      }
+      TORCH_CHECK(false, "Triton workspace allocation failed: ", status);
+    }
+  }
+
+  void* data() const { return data_; }
+
+  rtError_t retire(rtError_t launch_status) {
+    if (event_ == nullptr) {
+      return launch_status;
+    }
+    const auto status = aclrtRecordEvent(event_, stream_);
+    recorded_ = status == ACL_SUCCESS;
+    if (!recorded_) {
+      // A failed event record does not prove that nothing reached the stream.
+      // Fall back to a full stream wait before the block may be released.
+      std::fprintf(stderr, "Triton workspace event record failed: %d\n", static_cast<int>(status));
+      completed_ = aclrtSynchronizeStream(stream_) == ACL_SUCCESS;
+    }
+    // Retiring is bookkeeping, not part of the kernel launch. Reporting its
+    // failure as a launch failure would clear TorchNPU's task queue and drop
+    // unrelated pending work; the destructor still proves completion.
+    return launch_status;
+  }
+
+  ~LaunchWorkspace() noexcept {
+    // A destructor must never let an exception escape: that would call
+    // std::terminate. c10::DeviceGuard's constructor can throw, and in the
+    // default task-queue path this destructor runs on TorchNPU's release
+    // thread, where an exception has no caller to observe it. Leaking the
+    // block is the only failure mode that cannot corrupt a later allocation,
+    // so cleanup exceptions are caught and reported here. The cached path
+    // holds its Tensor as a member; that release runs after this body, outside
+    // this handler, so an allocator error there can still terminate.
+    try {
+      if (event_ == nullptr) {
+        // Cached path: the Tensor's recorded stream use makes the caching
+        // allocator retire the block through its own event queue.
+        return;
+      }
+      const c10::DeviceGuard guard(device_);
+      // retire() may have been skipped when submission threw after the kernel
+      // reached the stream, so a missing event record does not prove that no
+      // device work is outstanding. Only a successful stream wait does.
+      bool complete;
+      if (recorded_) {
+        complete = aclrtSynchronizeEvent(event_) == ACL_SUCCESS;
+      } else if (completed_) {
+        complete = true;
+      } else {
+        complete = aclrtSynchronizeStream(stream_) == ACL_SUCCESS;
+      }
+      if (!complete) {
+        // Completion cannot be proven, so the block must not be reused or
+        // released; leaking it is the only outcome that cannot corrupt a later
+        // allocation. This is an unrecoverable runtime state, not a normal path.
+        std::fprintf(stderr, "Triton could not confirm workspace completion; leaking the block\n");
+        return;
+      }
+      if (aclrtFree(data_) != ACL_SUCCESS) {
+        std::fprintf(stderr, "Triton could not free the workspace; leaking the block\n");
+      }
+      if (aclrtDestroyEvent(event_) != ACL_SUCCESS) {
+        std::fprintf(stderr, "Triton could not destroy the workspace event; leaking the handle\n");
+      }
+    } catch (...) {
+      std::fprintf(stderr, "Triton workspace cleanup raised; leaking the block\n");
+    }
+  }
+
+ private:
+  at::Tensor tensor_;
+  c10::Device device_{at::kPrivateUse1, 0};
+  aclrtStream stream_;
+  aclrtEvent event_ = nullptr;
+  void* data_ = nullptr;
+  bool recorded_ = false;
+  bool completed_ = false;
+};
+""", "workspace->data()", "ret = workspace->retire(ret);"
+
+
 @backend_strategy_registry.register("torch_npu", "allocate_memory")
 def allocate_memory(size, stream):
-    return f"workspace_addr_ptr = const_cast<void *>(at::empty({size}, at::TensorOptions().device(at::kPrivateUse1).dtype(at::kByte)).storage().data());"
+    return f"auto workspace = std::make_shared<LaunchWorkspace>({size}, {stream});"
 
 
 @backend_strategy_registry.register("mindspore", "allocate_sync_block_lock")
@@ -326,11 +452,15 @@ def pre_launch(first_call):
 
 
 @backend_strategy_registry.register("mindspore", "async_launch")
-def async_launch(func):
+def async_launch(func, has_workspace=False):
     return f'''mindspore::runtime::OpExecutor::DispatchLaunchTask({func});'''
 
 
 @backend_strategy_registry.register("torch_npu", "async_launch")
-def async_launch(func):
+def async_launch(func, has_workspace=False):
+    if has_workspace:
+        # EXECUTE_OPAPI transfers the captured owner to TorchNPU's release
+        # thread after submission. COMPILE_AND_EXECUTE does not transfer it.
+        return f"at_npu::native::OpCommand::RunOpApi(name, std::move({func}));"
     return f'''at_npu::native::OpCommand cmd;
     cmd.Name(name.c_str()).SetCustomHandler({func}).Run();'''

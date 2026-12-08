@@ -783,6 +783,20 @@ extern "C" {
     ret = rtKernelLaunchWithFlagV2(func, blockNum, &argsInfo, NULL, stream, 0, &cfgInfo);
 """
 
+    has_workspace = workspace_size > 0
+    workspace_code, workspace_pointer, workspace_retire = (
+        get_backend_func("workspace_support") if has_workspace else ("", "nullptr", "")
+    )
+    direct_launch_status = "ret = rtStreamSynchronize(stream);"
+    if workspace_retire:
+        direct_launch_status = """
+    if (ret == RT_ERROR_NONE) {
+      ret = rtStreamSynchronize(stream);
+    }
+    if (ret != RT_ERROR_NONE) {
+      PyErr_Format(PyExc_RuntimeError, "Triton workspace launch failed with status %d", static_cast<int>(ret));
+    }
+"""
     precompile_headers = f"""
 #include "precompiled.h"
 """
@@ -800,6 +814,7 @@ extern "C" {
 {cpp_msprof_extern}
 
 {cpp_device_pointer}
+{workspace_code}
 
 static void _launch(const char* kernelName, const void* func, rtStream_t stream, int gridX, int gridY, int gridZ, std::vector<std::vector<int64_t>> &tensorShapes, std::vector<int> &tensorKinds{', ' + arg_decls if len(signature) > 0 else ''}) {{
   // only 1D parallelization is supported for NPU
@@ -864,7 +879,7 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     }} args = {{
       {'static_cast<void*>(ffts_addr),' if target_support_ffts else ''}
       {('static_cast<void*>(syncBlockLock_ptr),' if lock_num > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
-      {('static_cast<void*>(workspace_addr_ptr),' if workspace_size > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
+      {(workspace_pointer + ',') if not metadata.force_simt_only else ''}
       {(lambda _rt: (', '.join(_rt) + ',') if _rt else '')(
         [f'static_cast<{ty_to_cpp(ty)}>(arg{i})' for i, ty in signature.items() if i not in constants and ty != "constexpr"]
       )}
@@ -873,12 +888,13 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     }};
     {cpp_msprof_call_before_launch}
     {cpp_kernel_launch}
+    {workspace_retire}
     {'void *&stream_ref = const_cast<void*&>(stream);' if enable_device_print else ''}
     {'cce::internal::DebugTunnel::Close(DTData, stream_ref);' if enable_device_print else ''}
     {cpp_msprof_call_after_launch}
-    {'return ret;' if enable_taskqueue else 'ret = rtStreamSynchronize(stream);'}
+    {'return ret;' if enable_taskqueue else direct_launch_status}
    }};
-   {f'''{get_backend_func("async_launch", "launch_call") if enable_taskqueue else ''}'''}
+   {f'''{get_backend_func("async_launch", "launch_call", has_workspace) if enable_taskqueue else ''}'''}
   return;
 }}
 
@@ -965,7 +981,12 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
 
   // raise exception asap
   {newline.join(ptr_decls)}
-  _launch(kernelName, function, stream, gridX, gridY, gridZ, tensorShapes, tensorKinds{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
+  try {{
+    _launch(kernelName, function, stream, gridX, gridY, gridZ, tensorShapes, tensorKinds{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
+  }} catch (const std::exception& error) {{
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return NULL;
+  }}
   if (PyErr_Occurred()) {{
     return NULL;
   }}
